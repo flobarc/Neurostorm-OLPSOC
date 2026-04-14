@@ -24,3 +24,5 @@ scripts/custom/__pycache__/
 processed_data/
 results_olpsoc_fullrun_v1/
 labels.csv
+necessary_changes.txt
+olpsoc_all_subjects_onsets.csv
