@@ -5,7 +5,7 @@
 </div>
 
 <div align="center">
-  <a href='LICENSE'><img src='https://img.shields.io/badge/license-MIT-yellow'></a>
+  <a href='LICENSE'><img src='https://img.shields.io/badge/license-Apache--2.0-yellow'></a>
   <a href='https://www.researchsquare.com/article/rs-6728658/v1'><img src='https://img.shields.io/badge/Preprint-NeuroSTORM-red'></a>  &nbsp;
   <a href='https://cuhk-aim-group.github.io/NeuroSTORM/'><img src='https://img.shields.io/badge/Project-NeuroSTORM-green'></a> &nbsp;
   <a href='https://github.com/CUHK-AIM-Group/NeuroSTORM'><img src="https://img.shields.io/badge/GitHub-NeuroSTORM-9E95B7?logo=github"></a> &nbsp; 
@@ -15,6 +15,8 @@
 
 
 ## Introduction
+
+This repository is a fork of the original NeuroSTORM project and adapts it for OLPSOC-based supervised classification of cognitive state during painful vs. non-painful image viewing. The goal of this fork is to train and evaluate NeuroSTORM-style models on preprocessed fMRI data with labeled onset windows for binary pain-state prediction.
 
 This repo provides a platform that covers all aspects involved in using deep learning for fMRI analysis. It is moderately encapsulated, highly customizable, and supports most common tasks and methods out of the box. 
 
