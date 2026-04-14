@@ -29,7 +29,7 @@ RUN pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url h
 RUN pip install tensorboard tensorboardX tqdm ipdb nvitop monai
 
 # 7. Install scientific and ML packages
-RUN pip install pytorch-lightning==1.9.4 neptune nibabel nilearn numpy
+RUN pip install pytorch-lightning==1.9.4 neptune nibabel nilearn numpy pandas scikit-learn
 
 # 8. Clone and install causal-conv1d
 RUN git clone https://github.com/Dao-AILab/causal-conv1d.git /opt/causal-conv1d \
@@ -38,12 +38,16 @@ RUN git clone https://github.com/Dao-AILab/causal-conv1d.git /opt/causal-conv1d 
 # 9. Clone and install mamba (State-Spaces)
 RUN git clone https://github.com/state-spaces/mamba.git /opt/mamba \
  && TORCH_CUDA_ARCH_LIST="12.0" pip install --no-cache-dir --no-build-isolation -e /opt/mamba
+RUN printf "from mamba_ssm.modules.mamba_simple import Mamba\n" > /opt/mamba/mamba_ssm/__init__.py
 
 # 10. (Optional) Create a non-root user for better security
 ARG USERNAME=app
 ARG UID=1001
 RUN useradd -m -u ${UID} ${USERNAME}
-USER ${USERNAME}
 
 WORKDIR /workspace
+COPY . /workspace
+RUN chmod +x /workspace/scripts/custom/train_olpsoc_neurostorm.sh
+RUN chown -R ${USERNAME}:${USERNAME} /workspace
+USER ${USERNAME}
 CMD ["/bin/bash"]

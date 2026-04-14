@@ -12,7 +12,6 @@ import neptune
 from utils.data_module import fMRIDataModule
 from utils.parser import str2bool
 from models.lightning_model import LightningModel
-from huggingface_hub import hf_hub_download
 
 
 def cli_main():
@@ -20,11 +19,11 @@ def cli_main():
     # ------------ args -------------
     parser = ArgumentParser(add_help=False, formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--seed", default=1234, type=int, help="random seeds. recommend aligning this argument with data split number to control randomness")
-    parser.add_argument("--dataset_name", type=str, choices=["HCP1200", "ABCD", "UKB", "Cobre", "ADHD200", "HCPA", "HCPD", "UCLA", "HCPEP", "HCPTASK", "GOD", "NSD", "BOLD5000", "MOVIE", "TransDiag"], default="HCP1200")
+    parser.add_argument("--dataset_name", type=str, choices=["HCP1200", "ABCD", "UKB", "Cobre", "ADHD200", "HCPA", "HCPD", "UCLA", "HCPEP", "HCPTASK", "GOD", "NSD", "BOLD5000", "MOVIE", "TransDiag", "OLPSOC"], default="HCP1200")
     parser.add_argument("--downstream_task_id", type=int, default="1", help="downstream task id")
     parser.add_argument("--downstream_task_type", type=str, default="classification", help="select either classification or regression according to your downstream task")
     parser.add_argument("--task_name", type=str, default="sex", help="specify the task name")
-    parser.add_argument("--loggername", default="default", type=str, help="A name of logger")
+    parser.add_argument("--loggername", default="tensorboard", type=str, help="A name of logger")
     parser.add_argument("--project_name", default="default", type=str, help="A name of project")
     parser.add_argument("--auto_resume", action='store_true', help="Whether to find the last checkpoint and resume the training")
     parser.add_argument("--resume_ckpt_path", type=str, help="A path to previous checkpoint. Use when you want to continue the training from the previous checkpoints")
@@ -44,6 +43,16 @@ def cli_main():
     _, _ = parser.parse_known_args()  # This command blocks the help message of Trainer class.
     parser = pl.Trainer.add_argparse_args(parser)
     args = parser.parse_args()
+
+    # Prefer a single visible GPU automatically when running on a CUDA machine
+    # unless the user already specified accelerator/devices/gpus explicitly.
+    if torch.cuda.is_available():
+        accelerator = getattr(args, "accelerator", None)
+        devices_arg = getattr(args, "devices", None)
+        gpus_arg = getattr(args, "gpus", None)
+        if accelerator in [None, "auto"] and devices_arg in [None, "auto"] and gpus_arg is None:
+            args.accelerator = "gpu"
+            args.devices = 1
     
     #override parameters
     max_epochs = args.max_epochs
@@ -162,13 +171,19 @@ def cli_main():
             path = args.load_model_path
         else:
             print('cannot find the ckpt file. try to download model from huggingface')
-            repo_id = "zxcvb20001/fMRI-GPT"
-            if args.model == 'neurostorm':
-                filename = "neurostorm/{}".format(os.path.basename(args.load_model_path))
-            elif args.model in ['swift']:
-                filename = "volume-based/{}/{}".format(args.model, os.path.basename(args.load_model_path))
-            
             try:
+                from huggingface_hub import hf_hub_download
+
+                repo_id = "zxcvb20001/fMRI-GPT"
+                if args.model == 'neurostorm':
+                    filename = "neurostorm/{}".format(os.path.basename(args.load_model_path))
+                elif args.model in ['swift']:
+                    filename = "volume-based/{}/{}".format(args.model, os.path.basename(args.load_model_path))
+                else:
+                    filename = None
+
+                if filename is None:
+                    raise ValueError(f"No Hugging Face fallback configured for model {args.model}")
                 path = hf_hub_download(repo_id=repo_id, filename=filename)
             except:
                 print('train from scratch')

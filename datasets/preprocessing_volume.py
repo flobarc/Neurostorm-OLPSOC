@@ -27,7 +27,7 @@ def select_middle_96(vector):
     return result
 
 
-def spatial_resampling(data, header, target_voxel_size=(2, 2, 2)):
+def spatial_resampling(data, header, target_voxel_size=(2, 2, 2), mode='trilinear'):
     current_voxel_size = header.get_zooms()[:3]
     scale_factors = [current / target for current, target in zip(current_voxel_size, target_voxel_size)]
     new_dims = [int(np.round(dim * scale)) for dim, scale in zip(data.shape[:3], scale_factors)]
@@ -41,7 +41,14 @@ def spatial_resampling(data, header, target_voxel_size=(2, 2, 2)):
     else:
         import ipdb; ipdb.set_trace()
     
-    resampled_tensor = F.interpolate(data_tensor, size=new_dims, mode='trilinear', align_corners=False)
+    interpolate_kwargs = {
+        "size": new_dims,
+        "mode": mode,
+    }
+    if mode != 'nearest':
+        interpolate_kwargs["align_corners"] = False
+
+    resampled_tensor = F.interpolate(data_tensor, **interpolate_kwargs)
     
     if data.ndim == 4:
         resampled_data = resampled_tensor.squeeze(1).permute(1, 2, 3, 0).numpy()
@@ -51,8 +58,15 @@ def spatial_resampling(data, header, target_voxel_size=(2, 2, 2)):
     return resampled_data
 
 
+def needs_spatial_resampling(header, target_voxel_size=(2, 2, 2), tol=1e-3):
+    current_voxel_size = header.get_zooms()[:3]
+    return any(abs(current - target) > tol for current, target in zip(current_voxel_size, target_voxel_size))
+
+
 def temporal_resampling(data, header, target_time_resolution=0.8):
     current_time_resolution = header.get_zooms()[3]
+    if abs(current_time_resolution - target_time_resolution) < 1e-6:
+        return data
     scale_factor = current_time_resolution / target_time_resolution
     
     original_t = data.shape[3]
@@ -67,6 +81,37 @@ def temporal_resampling(data, header, target_time_resolution=0.8):
     resampled_data = resampled_data.reshape(x, y, z, new_t)
     
     return resampled_data
+
+
+def find_mask_path(dataset_name, path):
+    if dataset_name == 'olpsoc':
+        if path.endswith('_desc-preproc_bold.nii.gz'):
+            return path.replace('_desc-preproc_bold.nii.gz', '_desc-brain_mask.nii.gz')
+        if path.endswith('_desc-preproc_bold.nii'):
+            return path.replace('_desc-preproc_bold.nii', '_desc-brain_mask.nii')
+        dirname = os.path.dirname(path)
+        basename = os.path.basename(path)
+        generic_candidates = [
+            basename.replace('_bold.nii.gz', '_brain_mask.nii.gz'),
+            basename.replace('_bold.nii', '_brain_mask.nii'),
+            basename.replace('.nii.gz', '_brain_mask.nii.gz'),
+            basename.replace('.nii', '_brain_mask.nii'),
+        ]
+        for candidate in generic_candidates:
+            candidate_path = os.path.join(dirname, candidate)
+            if candidate != basename and os.path.exists(candidate_path):
+                return candidate_path
+        raise ValueError(f'Could not infer OLPSOC brain mask path from {path}')
+
+    if dataset_name in ['abcd', 'cobre', 'hcpep']:
+        return path[:-19] + 'brain_mask.nii.gz'
+    if dataset_name == 'movie':
+        return path[:-57] + 'space-MNI152NLin2009cAsym_desc-brain_mask.nii.gz'
+    if dataset_name == 'transdiag':
+        return path[:-19] + 'brainmask.nii.gz'
+    if dataset_name == 'ucla':
+        return path[:-14] + 'brainmask.nii.gz'
+    return None
 
 
 def read_data(dataset_name, delete_after_preprocess, filename, load_root, save_root, subj_name, count, queue=None, scaling_method=None, fill_zeroback=False):
@@ -84,51 +129,60 @@ def read_data(dataset_name, delete_after_preprocess, filename, load_root, save_r
     if not isExist:
         os.makedirs(save_dir)
 
+    mask_path = find_mask_path(dataset_name, path)
+    mask_data = None
+    mask_header = None
+    if mask_path is not None:
+        try:
+            mask = nib.load(mask_path)
+            mask_data = mask.get_fdata().astype(np.float32)
+            mask_header = mask.header
+        except Exception:
+            print('mask open failed. {}'.format(mask_path))
+            import ipdb; ipdb.set_trace()
+
     # resampling to fixed spatial and temporal resolution
-    data = spatial_resampling(data, header)
+    if needs_spatial_resampling(header):
+        data = spatial_resampling(data, header, mode='trilinear')
+    else:
+        data = data.astype(np.float32)
+
+    if mask_data is not None:
+        if needs_spatial_resampling(mask_header):
+            mask_data = spatial_resampling(mask_data, mask_header, mode='nearest')
+        mask_data = select_middle_96(mask_data)
+
     data = temporal_resampling(data, header)
     data = select_middle_96(data)
 
     # load brain mask
-    if dataset_name in ['hcpya', 'hcpa', 'hcpd', 'ukb', 'hcptask']:
+    if dataset_name in ['hcpya', 'hcpa', 'hcpd', 'ukb', 'hcptask'] and mask_data is None:
         background = data==0
     else:
-        if dataset_name in ['abcd', 'cobre', 'hcpep']:
-            mask_path = path[:-19] + 'brain_mask.nii.gz'
-        elif dataset_name == 'movie':
-            mask_path = path[:-57] + 'space-MNI152NLin2009cAsym_desc-brain_mask.nii.gz'
-        elif dataset_name == 'transdiag':
-            mask_path = path[:-19] + 'brainmask.nii.gz'
-        elif dataset_name == 'ucla':
-            mask_path = path[:-14] + 'brainmask.nii.gz'
-
-        try:
-            mask = nib.load(mask_path)
-            background = mask.get_fdata()
-            mask_header = mask.header
-        except:
-            print('mask open failed. {}'.format(mask_path))
-            import ipdb; ipdb.set_trace()
-            # return None
-
-        background = spatial_resampling(background, mask_header)
-        background = select_middle_96(background)
-        background = background==0
+        if mask_data is None:
+            raise ValueError(f'No brain mask available for dataset={dataset_name}, file={path}')
+        background = mask_data < 0.5
 
     data[background] = 0
-    data[data<0] = 0
+    if dataset_name != 'olpsoc':
+        data[data<0] = 0
     data = torch.Tensor(data)
 
     # normalization
+    if not np.any(~background):
+        raise ValueError(f'All voxels are background after masking: {path}')
     if scaling_method == 'z-norm':
         global_mean = data[~background].mean()
         global_std = data[~background].std()
+        if global_std == 0:
+            raise ValueError(f'Zero in-brain standard deviation: {path}')
         data_temp = (data - global_mean) / global_std
     elif scaling_method == 'minmax':
         data_temp = (data - data[~background].min()) / (data[~background].max() - data[~background].min())
 
     data_global = torch.empty(data.shape)
-    data_global[background] = data_temp[~background].min() if not fill_zeroback else 0
+    background_fill = 0 if (fill_zeroback or dataset_name == 'olpsoc') else data_temp[~background].min()
+    data_global[background] = background_fill
     data_global[~background] = data_temp[~background]
 
     data_global = data_global.type(torch.float16)
@@ -213,6 +267,8 @@ def determine_subject_name(dataset_name, filename):
         return filename.split('_acq')[0]
     elif dataset_name == 'transdiag':
         return filename.split('_task-testPA')[0].split('-')[1]
+    elif dataset_name == 'olpsoc':
+        return os.path.splitext(filename)[0].replace('.nii', '')
 
 def handle_delete_nii(load_root, save_root, filename, subj_name):
     path = os.path.join(load_root, filename)

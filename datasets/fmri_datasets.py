@@ -7,6 +7,7 @@ import numpy as np
 import random
 import math
 import pandas as pd
+from pathlib import Path
 
 
 def pad_to_96(y):
@@ -534,4 +535,114 @@ class TransDiag(BaseDataset):
         if self.train: 
             self.target_values = np.array([tup[6] for tup in data]).reshape(-1, 1)
         
+        return data
+
+
+class OLPSOC(BaseDataset):
+    def __init__(self, **kwargs):
+        self._path_cache = {}
+        super().__init__(**kwargs)
+
+    def _read_label_csv(self):
+        csv_path = getattr(self, "label_csv_path", None)
+        if not csv_path:
+            raise ValueError("OLPSOC requires --label_csv_path")
+
+        sep = getattr(self, "label_csv_sep", ";")
+        df = pd.read_csv(csv_path, sep=sep)
+        required_columns = {
+            "subject_id",
+            "run",
+            "run_file",
+            "start_pt_frame",
+            "window_length_pt",
+            "label",
+        }
+        missing = required_columns - set(df.columns)
+        if missing:
+            raise ValueError(f"OLPSOC CSV is missing required columns: {sorted(missing)}")
+        return df
+
+    def _resolve_subject_path(self, img_root, row):
+        cache_key = (str(row["subject_id"]), str(row["run"]), str(row["run_file"]))
+        if cache_key in self._path_cache:
+            return self._path_cache[cache_key]
+
+        run_file = str(row["run_file"])
+        subject_id = str(row["subject_id"])
+        run_id = str(row["run"])
+        run_stem = Path(run_file).stem
+
+        candidates = [
+            img_root / run_stem,
+            img_root / f"{subject_id}_run{run_id}",
+            img_root / f"{subject_id}_run{run_id}_4D",
+            img_root / subject_id / run_stem,
+            img_root / subject_id / f"run{run_id}",
+            img_root / subject_id,
+        ]
+
+        for candidate in candidates:
+            if candidate.is_dir():
+                self._path_cache[cache_key] = str(candidate)
+                return str(candidate)
+
+        raise FileNotFoundError(
+            f"Could not find preprocessed .pt folder for subject={subject_id}, "
+            f"run={run_id}, run_file={run_file} under {img_root}"
+        )
+
+    def _set_data(self, root, subject_dict):
+        data = []
+        img_root = Path(root) / "img"
+        df = self._read_label_csv()
+        selected_subjects = set(subject_dict.keys())
+        skipped_missing_paths = 0
+
+        for row_idx, row in df.iterrows():
+            subject_name = str(row["subject_id"])
+            if subject_name not in selected_subjects:
+                continue
+
+            try:
+                subject_path = self._resolve_subject_path(img_root, row)
+            except FileNotFoundError:
+                skipped_missing_paths += 1
+                continue
+            num_frames = len(os.listdir(subject_path))
+            start_frame = int(row["start_pt_frame"])
+            sequence_length = int(row["window_length_pt"])
+
+            if start_frame < 0:
+                continue
+            if start_frame + sequence_length > num_frames:
+                continue
+
+            label = int(row["label"])
+            sex = 0
+            sample_id = f"{subject_name}_run{row['run']}_row{row_idx}"
+            data_tuple = (
+                row_idx,
+                sample_id,
+                subject_path,
+                start_frame,
+                sequence_length,
+                num_frames,
+                label,
+                sex,
+            )
+            data.append(data_tuple)
+
+        if skipped_missing_paths:
+            print(f"OLPSOC: skipped {skipped_missing_paths} rows because their run folders were not present under {img_root}")
+
+        if not data:
+            raise ValueError(
+                f"OLPSOC found no usable samples under {img_root}. "
+                "Check that your copied run folders and CSV rows refer to the same subset."
+            )
+
+        if self.train:
+            self.target_values = np.array([tup[6] for tup in data], dtype=np.int64).reshape(-1, 1)
+
         return data

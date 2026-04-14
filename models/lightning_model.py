@@ -11,7 +11,7 @@ import time
 
 import torchmetrics
 import torchmetrics.classification
-from torchmetrics.classification import BinaryAccuracy, BinaryAUROC, MulticlassAccuracy, MulticlassAUROC
+from torchmetrics.classification import BinaryAccuracy, BinaryAUROC, BinaryF1Score, BinaryPrecision, BinaryRecall, MulticlassAccuracy, MulticlassAUROC, MulticlassF1Score, MulticlassPrecision, MulticlassRecall
 from torchmetrics import  PearsonCorrCoef # Accuracy,
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_curve
 import monai.transforms as monai_t
@@ -133,8 +133,7 @@ class LightningModel(pl.LightningModule):
                 logits, head_features = self.output_head.forward_with_features(feature)
             else:
                 logits = self.output_head(feature)
-            logits = logits.squeeze()
-            target = target_value.float().squeeze()
+            target = target_value.long().view(-1)
         # Regression task
         elif self.hparams.downstream_task_type == 'regression':
             logits = self.output_head(feature) # (batch,1) or # tuple((batch,1), (batch,1))
@@ -240,12 +239,10 @@ class LightningModel(pl.LightningModule):
             self.start_time_data = time.time()
 
             if self.hparams.downstream_task_type == 'classification' or self.hparams.scalability_check:
-                if self.hparams.num_classes == 2:
-                    loss = F.binary_cross_entropy_with_logits(logits, target)
-                    acc = self.metric.get_accuracy_binary(logits, target.float().squeeze())
-                elif self.hparams.num_classes > 2:
-                    loss = F.cross_entropy(logits, target.long().squeeze())
-                    acc = self.metric.get_accuracy(logits, target.float().squeeze())
+                if logits.ndim == 1:
+                    logits = logits.unsqueeze(0)
+                loss = F.cross_entropy(logits, target)
+                acc = self.metric.get_accuracy(logits, target)
                 
                 result_dict = {
                     f"{mode}_loss": loss,
@@ -290,9 +287,9 @@ class LightningModel(pl.LightningModule):
         if self.hparams.num_classes == 2:
             for subj in subjects:
                 subj_logits = total_out_logits[subj_array == subj]
-                subj_avg_logits.append(torch.mean(subj_logits).item())
+                subj_avg_logits.append(torch.mean(subj_logits, dim=0))
                 subj_targets.append(total_out_target[subj_array == subj][0].item())
-            subj_avg_logits = torch.tensor(subj_avg_logits, device = total_out_logits.device) 
+            subj_avg_logits = torch.stack(subj_avg_logits)
             subj_targets = torch.tensor(subj_targets, device = total_out_target.device) 
         elif self.hparams.num_classes > 2:
             for subj in subjects:
@@ -305,26 +302,44 @@ class LightningModel(pl.LightningModule):
         if self.hparams.downstream_task_type == 'classification' or self.hparams.scalability_check:
             if self.hparams.num_classes == 2:
                 acc_func = BinaryAccuracy().to(total_out_logits.device)
+                precision_func = BinaryPrecision().to(total_out_logits.device)
+                recall_func = BinaryRecall().to(total_out_logits.device)
+                f1_func = BinaryF1Score().to(total_out_logits.device)
             elif self.hparams.num_classes > 2:
                 acc_func = MulticlassAccuracy(num_classes=self.hparams.num_classes).to(total_out_logits.device)
                 acc3_func = MulticlassAccuracy(num_classes=self.hparams.num_classes, top_k=3).to(total_out_logits.device)
+                precision_func = MulticlassPrecision(num_classes=self.hparams.num_classes, average="macro").to(total_out_logits.device)
+                recall_func = MulticlassRecall(num_classes=self.hparams.num_classes, average="macro").to(total_out_logits.device)
+                f1_func = MulticlassF1Score(num_classes=self.hparams.num_classes, average="macro").to(total_out_logits.device)
 
             if self.hparams.num_classes == 2:
                 auroc_func = BinaryAUROC().to(total_out_logits.device)
-                acc = acc_func((subj_avg_logits >= 0).int(), subj_targets)
-                # bal_acc_sk = balanced_accuracy_score(subj_targets.cpu(), (subj_avg_logits>=0).int().cpu())
-                auroc = auroc_func(torch.sigmoid(subj_avg_logits), subj_targets)
+                probs = torch.softmax(subj_avg_logits, dim=1)[:, 1]
+                preds = subj_avg_logits.argmax(dim=1)
+                acc = acc_func(preds, subj_targets)
+                precision = precision_func(preds, subj_targets)
+                recall = recall_func(preds, subj_targets)
+                f1 = f1_func(preds, subj_targets)
+                bal_acc = balanced_accuracy_score(subj_targets.cpu(), preds.cpu())
+                auroc = auroc_func(probs, subj_targets)
             elif self.hparams.num_classes > 2:
                 auroc_func = MulticlassAUROC(num_classes=self.hparams.num_classes).to(total_out_logits.device)
                 acc = acc_func(subj_avg_logits, subj_targets.long())
                 acc3 = acc3_func(subj_avg_logits, subj_targets.long())
-                # bal_acc_sk = balanced_accuracy_score(subj_targets.cpu(), subj_avg_logits.max(dim=1)[1].int().cpu())
+                preds = subj_avg_logits.argmax(dim=1)
+                precision = precision_func(subj_avg_logits, subj_targets.long())
+                recall = recall_func(subj_avg_logits, subj_targets.long())
+                f1 = f1_func(subj_avg_logits, subj_targets.long())
+                bal_acc = balanced_accuracy_score(subj_targets.cpu(), preds.cpu())
                 auroc = auroc_func(subj_avg_logits, subj_targets.long())
 
                 self.log(f"{mode}_acc3", acc3, sync_dist=True)
 
             self.log(f"{mode}_acc", acc, sync_dist=True)
-            # self.log(f"{mode}_balacc", bal_acc_sk, sync_dist=True)
+            self.log(f"{mode}_balanced_acc", bal_acc, sync_dist=True)
+            self.log(f"{mode}_precision", precision, sync_dist=True)
+            self.log(f"{mode}_recall", recall, sync_dist=True)
+            self.log(f"{mode}_f1", f1, sync_dist=True)
             self.log(f"{mode}_AUROC", auroc, sync_dist=True)
 
         # regression target is normalized
@@ -420,7 +435,7 @@ class LightningModel(pl.LightningModule):
                 output = torch.stack([logits[1].squeeze(), target], dim=1)
                 output = output.detach().cpu()
             else:
-                output = [logits.squeeze().detach().cpu(), target.squeeze().detach().cpu(), None if head_features is None else head_features.detach().cpu()]
+                output = [logits.detach().cpu(), target.detach().cpu(), None if head_features is None else head_features.detach().cpu()]
             
             return (subj, output)
 
@@ -502,7 +517,7 @@ class LightningModel(pl.LightningModule):
             self._calculate_loss(batch, mode="test")
         else:
             subj, logits, target, head_features = self._compute_logits(batch)
-            output = [logits.squeeze().detach().cpu(), target.squeeze().detach().cpu(), None if head_features is None else head_features.detach().cpu()]
+            output = [logits.detach().cpu(), target.detach().cpu(), None if head_features is None else head_features.detach().cpu()]
 
             return (subj, output)
 

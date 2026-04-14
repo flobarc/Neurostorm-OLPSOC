@@ -5,8 +5,7 @@ import torch.nn as nn
 class cls_head_v1(nn.Module):
     def __init__(self, num_classes=2, num_tokens = 96):
         super(cls_head_v1, self).__init__()
-        num_outputs = 1 if num_classes == 2 else num_classes
-        self.head = nn.Linear(num_tokens, num_outputs)
+        self.head = nn.Linear(num_tokens, num_classes)
         self.avgpool = nn.AdaptiveAvgPool1d(1)
         self.norm = nn.LayerNorm(num_tokens)
 
@@ -35,7 +34,7 @@ class cls_head_v1(nn.Module):
 class cls_head_v2(nn.Module):
     def __init__(self, num_classes=2, num_tokens = 96):
         super(cls_head_v2, self).__init__()
-        num_outputs = 1 if num_classes == 2 else num_classes
+        num_outputs = num_classes
         self.hidden = nn.Linear(num_tokens, 4*num_tokens)
         self.head = nn.Linear(4*num_tokens, num_outputs)
         self.avgpool = nn.AdaptiveAvgPool1d(1)
@@ -81,7 +80,7 @@ class TransformerEncoder(nn.Module):
 class cls_head_v3(nn.Module):
     def __init__(self, num_classes, num_tokens=160, emb_size=288, num_heads=8, num_layers=6, forward_expansion=4, dropout=0.1):
         super().__init__()
-        num_outputs = 1 if num_classes == 2 else num_classes
+        num_outputs = num_classes
         self.cls_token = nn.Parameter(torch.zeros(1, 1, emb_size))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens + 1, emb_size))
         self.transformer_encoder = TransformerEncoder(emb_size=emb_size, num_heads=num_heads, num_layers=num_layers, forward_expansion=forward_expansion, dropout=dropout)

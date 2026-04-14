@@ -27,6 +27,14 @@ This platform is proposed in our paper *Towards a General-Purpose Foundation Mod
 - Implementations of NeuroSTORM and other commonly used fMRI analysis models.
 - Customization options for all stages. You can quickly add custom preprocessing procedures, pre-training methods, fine-tuning strategies, new downstream tasks, and implement other models on the platform.
 
+This fork also adds an OLPSOC workflow for supervised pain vs non-pain classification from preprocessed fMRI volumes. The fork includes:
+
+- an `OLPSOC` dataset path driven by a labeled onset CSV
+- supervised train/val/test data loading for `(x, label)` batches
+- a 2-logit classification head with `CrossEntropyLoss`
+- classification metrics including accuracy, balanced accuracy, precision, recall, F1, and AUROC
+- helper scripts for OLPSOC training and preprocessing sanity checks
+
 
 ## 🚀 Updates
 * __[2025.12.09]__: Release demo code, including automated data and model downloads. Performed age regression, gender classification, and phenotype prediction on sample data. Release the code for all benchmark tasks (task4).
@@ -150,6 +158,44 @@ python preprocessing_volume.py --dataset_name hcp --load_root ./data/hcp --save_
 ```
 
 We recommend setting the number of processes to match the number of idle CPU cores to speed up processing. If you need to delete the original files to free up disk space, you can use `--delete_after_preprocess`, and the tool will delete the original data after processing each sequence. If you didn't delete them during runtime, you can run the tool again and use `--delete_nii`. The tool will check if preprocessed files exist in the output folder and then delete the original files.
+
+### 3.2.1 OLPSOC / fMRIPrep-specific preprocessing
+
+For OLPSOC data processed with fMRIPrep, use the preprocessed BOLD derivative in MNI space together with the matching fMRIPrep brain mask:
+
+- `*_space-MNI152NLin2009cAsym_res-2_desc-preproc_bold.nii.gz`
+- `*_space-MNI152NLin2009cAsym_res-2_desc-brain_mask.nii.gz`
+
+The OLPSOC path in `datasets/preprocessing_volume.py` is designed to:
+
+- use the matching brain mask instead of exact-zero background detection
+- skip spatial resampling when the input is already at `2 x 2 x 2 mm`
+- resample masks with nearest-neighbor when spatial resampling is needed
+- threshold masks with `< 0.5` after interpolation
+- keep temporal resampling to `TR = 0.8`
+- preserve negative in-brain values for OLPSOC before z-normalization
+
+Example preprocessing command:
+
+```bash
+cd NeuroSTORM/datasets
+python preprocessing_volume.py \
+  --dataset_name olpsoc \
+  --load_root /path/to/fmriprep_bold_files \
+  --save_root /path/to/olpsoc_pt_all \
+  --num_processes 8
+```
+
+This will create a structure like:
+
+```text
+olpsoc_pt_all/
+  img/
+    sub-..._run-1_..._desc-preproc_bold/
+      frame_0.pt
+      frame_1.pt
+      ...
+```
 
 
 ### 3.3 Converting 4D Volume to 2D ROIs data
@@ -372,6 +418,58 @@ python main.py \
   --window_size 4 4 4 4 \
   --load_model_path ./output/neurostorm/pt_neurostorm_mae_ratio0.5.ckpt
  ```
+
+### 5.3 OLPSOC supervised classification
+
+This fork adds a custom `OLPSOC` dataset path for binary pain classification. The expected setup is:
+
+- processed `.pt` frame folders under `IMAGE_PATH/img`
+- one labeled onset CSV with at least:
+  - `subject_id`
+  - `run`
+  - `run_file`
+  - `start_pt_frame`
+  - `window_length_pt`
+  - `label`
+
+The helper script `scripts/custom/train_olpsoc_neurostorm.sh` runs a minimal supervised classification setup. A direct command looks like:
+
+```bash
+python main.py \
+  --loggername tensorboard \
+  --project_name olpsoc_fullrun_v1 \
+  --dataset_name OLPSOC \
+  --image_path /path/to/olpsoc_pt_all \
+  --label_csv_path /path/to/olpsoc_labels.csv \
+  --downstream_task_type classification \
+  --task_name pain_classification \
+  --num_classes 2 \
+  --model neurostorm \
+  --batch_size 1 \
+  --eval_batch_size 1 \
+  --sequence_length 13 \
+  --img_size 96 96 96 13 \
+  --learning_rate 1e-4 \
+  --num_workers 4 \
+  --accelerator gpu \
+  --devices 1 \
+  --max_epochs 20
+```
+
+For smoke tests, you can additionally set:
+
+```bash
+--num_sanity_val_steps 0 \
+--limit_train_batches 2 \
+--limit_val_batches 2 \
+--limit_test_batches 2
+```
+
+Useful helper scripts in this fork:
+
+- `scripts/custom/train_olpsoc_neurostorm.sh`
+- `scripts/custom/sanity_check_olpsoc_pt.py`
+- `scripts/custom/selftest_preprocessing_olpsoc.py`
 
 
 ## 6. How to ues your own dataset

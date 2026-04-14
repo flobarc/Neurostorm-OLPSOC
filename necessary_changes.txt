@@ -1,0 +1,491 @@
+#### This repo is a fork of Neustorm cloned under https://github.com/flobarc/NeuroSTORM ####
+
+#### change Neurostorm so it accepts my OLPSOC Dataset with painful / non-painful input ####
+
+
+For your already processed `.pt` volumes, the clean path is to turn NeuroSTORM into a supervised binary classifier. Based on your current structure, the changes fall into five places: dataset, datamodule, model head, training objective, and evaluation/inference.
+
+**1. Dataset: return `(x, label)` instead of only fMRI volumes**
+
+In [fmri_datasets.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/datasets/fmri_datasets.py), you need a supervised dataset class where each CSV row is one labeled sample.
+
+Each row should provide:
+- `subject_id`
+- `start_vol`
+- `length_frame` or the number of frames to load
+- `label` where `0 = non-painful`, `1 = painful`
+
+What this dataset should do:
+- read the CSV in `__init__`
+- in `__getitem__`, use `subject_id` to find the subject folder
+- load `frame_<start_vol>.pt` through the end of the sequence
+- stack the frames exactly like your current code does
+- return `x, label`
+
+Recommended mapping:
+```python
+idx_to_class = {0: "non_painful", 1: "painful"}
+class_to_idx = {"non_painful": 0, "painful": 1}
+```
+
+Important:
+- keep this mapping fixed everywhere
+- do not infer it ad hoc in different files
+
+You can keep your current dataset for contrastive/self-supervised work and add a new one, for example `PainClassificationDataset`.
+
+**2. Datamodule: use the new labeled dataset for train/val/test**
+
+In [data_module.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/utils/data_module.py), update the data loading so training uses the classification dataset.
+
+You need:
+- train dataset built from the training CSV
+- validation dataset built from the validation CSV
+- test dataset built from the test CSV
+- dataloaders that return batches of:
+  - `x`: fMRI tensor batch
+  - `label`: integer tensor of shape `[B]`
+
+Good checks here:
+- `label.dtype` should be `torch.long`
+- batch shape should be consistent across all samples
+- train/val/test splits should not leak the same subject if you want subject-independent evaluation
+
+If classes are imbalanced, this is also where you may add:
+- weighted sampling
+- or class weights for the loss
+
+**3. Model: add a final classification head**
+
+In [neurostorm.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/models/neurostorm.py), keep the backbone/encoder and add a classifier head on top.
+
+You need:
+- one feature vector per sample from the encoder
+- a final linear layer with 2 outputs
+
+Example shape:
+```python
+self.classifier = nn.Linear(feature_dim, 2)
+```
+
+Forward pass concept:
+```python
+features = self.encoder(x)
+features = self.pool(features)   # if needed
+logits = self.classifier(features)
+return logits
+```
+
+The only architectural requirement is that before the classifier you must have shape:
+```python
+[B, feature_dim]
+```
+
+If your encoder outputs a sequence or spatiotemporal tensor, add a reduction step first, such as:
+- temporal mean pooling
+- global average pooling
+- CLS token if the architecture already has one
+
+For binary classification, use `2` output neurons, not `1`, if you want the simplest setup with `CrossEntropyLoss`.
+
+Meaning of output neurons:
+- output index `0` = non-painful
+- output index `1` = painful
+
+That meaning comes from your dataset labels.
+
+**4. Training objective: switch to supervised classification loss**
+
+In your training logic, likely in [main.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/main.py) and possibly inside the model module if training is wrapped there, change the objective to classification.
+
+Use:
+```python
+loss = F.cross_entropy(logits, labels)
+```
+
+Requirements:
+- `logits` shape: `[B, 2]`
+- `labels` shape: `[B]`
+- `labels` values: only `0` or `1`
+
+If your current training is contrastive/reconstruction/self-supervised, that part must be bypassed or replaced for this run.
+
+If classes are imbalanced, use:
+```python
+nn.CrossEntropyLoss(weight=class_weights)
+```
+
+**5. Metrics: evaluate the actual task, not just loss**
+
+Add classification metrics during validation/test:
+- accuracy
+- balanced accuracy
+- precision
+- recall
+- F1
+- ROC-AUC if you want probability-based evaluation
+
+This matters because plain accuracy can be misleading if one class is more common.
+
+Prediction logic:
+```python
+pred = logits.argmax(dim=1)
+```
+
+Probability of painful:
+```python
+prob_painful = torch.softmax(logits, dim=1)[:, 1]
+```
+
+**6. Config/arguments: add task-specific settings**
+
+In [main.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/main.py), add or update config arguments for:
+- path to labeled CSV
+- number of classes = `2`
+- task mode = `classification`
+- class names if you want logging
+- sequence length / number of frames to load
+- whether to use pretrained encoder weights
+
+Useful flags:
+- `--train_csv`
+- `--val_csv`
+- `--test_csv`
+- `--num_classes 2`
+- `--task classification`
+
+**7. Decide whether to freeze or finetune the backbone**
+
+You need to choose one of these training modes:
+- train only the classifier head first
+- finetune the whole model
+- freeze early layers, finetune later ones plus the head
+
+A practical sequence:
+1. start with pretrained NeuroSTORM encoder frozen
+2. train the classifier head
+3. then unfreeze some or all of the encoder and finetune
+
+That is often more stable with small neuroimaging datasets.
+
+**8. Subject-level split and leakage prevention**
+
+For your task this is crucial.
+
+Do not randomly split rows only, because samples from the same subject can leak into train and validation. Prefer:
+- split by `subject_id`, or
+- at minimum by run/block depending on your evaluation goal
+
+Otherwise the model may look good but mostly learn subject-specific patterns.
+
+**9. Sanity checks before full training**
+
+Before training, verify:
+- one CSV row loads the expected `.pt` sequence
+- `start_vol` really matches your stored frame numbering
+- `length_frame` matches how many frames you load
+- labels are only `0` and `1`
+- one batch has the expected shape
+- the classifier outputs `[B, 2]`
+- one loss step runs without shape/type errors
+
+**10. Inference: map predicted index back to class name**
+
+At the end, define one shared mapping:
+```python
+idx_to_class = {0: "non_painful", 1: "painful"}
+```
+
+Then:
+```python
+pred_idx = logits.argmax(dim=1)
+pred_name = idx_to_class[pred_idx.item()]
+```
+
+That is how the model “knows” what each output neuron means: because you trained it with that fixed integer encoding.
+
+**Minimum concrete code changes**
+
+If we reduce this to the essential edits, you likely need:
+
+1. In [fmri_datasets.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/datasets/fmri_datasets.py)
+- add a supervised dataset class that reads your CSV
+- load sequence from `start_vol`
+- return `x, label`
+
+2. In [data_module.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/utils/data_module.py)
+- instantiate that dataset for train/val/test
+- ensure dataloaders yield `(x, label)`
+
+3. In [neurostorm.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/models/neurostorm.py)
+- add `nn.Linear(feature_dim, 2)`
+- return logits for classification
+
+4. In [main.py](e:/OLPSOC/Neurostorm/Neurostorm_repo/NeuroSTORM/main.py)
+- switch training from the old objective to `CrossEntropyLoss`
+- log classification metrics
+- add task/config parameters for labeled CSVs and `num_classes=2`
+
+**Recommended structure**
+
+I would keep your existing self-supervised dataset/model path intact and add a separate supervised path:
+- current path: pretraining
+- new path: painful vs non-painful classification
+
+That keeps the code much easier to reason about.
+
+If you want, the next useful step is for me to draft the exact implementation plan for these four files, with the expected method signatures and tensor shapes, so you can code it without guessing.
+
+
+
+
+######### Huggingface checkpoint integrieren ##########
+
+
+The Hugging Face checkpoints are usable, and they look like PyTorch Lightning checkpoints rather than plain state_dicts. As of March 18, 2026, the public NeuroSTORM Hugging Face repo exposes at least these files:
+
+volume-based/swift/pt_swift_contrastive_type1.ckpt
+fmrifound/pt_fmrifound_mae_ratio0.5.ckpt
+fmrifound/pt_fmrifound_mae_ratio0.8.ckpt
+Sources:
+
+https://huggingface.co/zxcvb20001/NeuroSTORM/tree/main/volume-based/swift
+https://huggingface.co/zxcvb20001/NeuroSTORM/tree/main/fmrifound
+One quick correction: the June 11, 2025 NeuroSTORM preprint describes pretraining on “over 50,000 subjects,” not 5,000. Source: https://cuhk-aim-group.github.io/NeuroSTORM/ and https://arxiv.org/abs/2506.11167v1
+
+How to use them
+
+You usually have two options:
+
+Load the full Lightning checkpoint into the original model class, then fine-tune.
+Load only the backbone weights, attach your own 2-class head, and train for painful vs non-painful.
+For your task, option 2 is usually the right one.
+
+Typical workflow
+
+Download the .ckpt from Hugging Face.
+Instantiate the NeuroSTORM backbone with the same architecture settings used by that checkpoint.
+Load checkpoint weights into the backbone.
+Replace or add a classifier head:
+self.classifier = nn.Linear(feature_dim, 2)
+Train on your labeled dataset with CrossEntropyLoss.
+What the loading code usually looks like
+
+If the checkpoint is a Lightning checkpoint, the weights are often under state_dict:
+
+import torch
+from huggingface_hub import hf_hub_download
+
+ckpt_path = hf_hub_download(
+    repo_id="zxcvb20001/NeuroSTORM",
+    filename="volume-based/swift/pt_swift_contrastive_type1.ckpt",
+)
+
+ckpt = torch.load(ckpt_path, map_location="cpu")
+state_dict = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
+Then either load everything:
+
+model.load_state_dict(state_dict, strict=False)
+or load only backbone keys after stripping their prefix:
+
+backbone_state = {}
+for k, v in state_dict.items():
+    if k.startswith("model.") or k.startswith("backbone.") or k.startswith("encoder."):
+        new_k = k.split(".", 1)[1]
+        backbone_state[new_k] = v
+
+missing, unexpected = model.backbone.load_state_dict(backbone_state, strict=False)
+print("missing:", missing)
+print("unexpected:", unexpected)
+The exact prefixes depend on how this repo saved the checkpoint, but that is the pattern.
+
+What you need in your project
+
+For painful vs non-painful fine-tuning, your model should look conceptually like this:
+
+class PainClassifier(nn.Module):
+    def __init__(self, backbone, feature_dim):
+        super().__init__()
+        self.backbone = backbone
+        self.classifier = nn.Linear(feature_dim, 2)
+
+    def forward(self, x):
+        features = self.backbone(x)   # shape should end at [B, F] or be pooled to it
+        logits = self.classifier(features)
+        return logits
+And train with:
+
+loss = torch.nn.functional.cross_entropy(logits, labels)
+with:
+
+0 = non-painful
+1 = painful
+What I would recommend for you
+
+Use one of the volume-based checkpoints as pretrained initialization, freeze the backbone first, train only the 2-class head for a few epochs, then unfreeze and fine-tune the whole model at a smaller learning rate. That is usually the safest transfer-learning setup for fMRI.
+
+Important practical check
+
+Because these are .ckpt files, the biggest question is not Hugging Face itself, but whether your local models/neurostorm.py matches the checkpoint architecture closely enough for the weights to load. If the class names or tensor shapes differ, you may need a small key-remapping step.
+
+If you want, I can do the next concrete step and show you exactly how to wire one of those Hugging Face checkpoints into your local main.py and models/neurostorm.py.
+
+
+#### Hugging Face Integration 2 #####
+
+
+Here’s the concrete path I’d use to fine-tune a Hugging Face NeuroSTORM checkpoint for painful vs non-painful.
+
+1. Pick the checkpoint that matches the backbone you want
+
+The public Hugging Face repo currently exposes at least:
+
+volume-based/swift/pt_swift_contrastive_type1.ckpt
+fmrifound/pt_fmrifound_mae_ratio0.5.ckpt
+fmrifound/pt_fmrifound_mae_ratio0.8.ckpt
+Use a checkpoint only with the matching model family/config. In other words:
+
+pt_swift_contrastive_type1.ckpt goes with the SwiFT backbone
+the pt_fmrifound_*.ckpt files go with the MAE/fMRIFound-style backbone
+Sources:
+
+https://huggingface.co/zxcvb20001/NeuroSTORM/tree/main/volume-based/swift
+https://huggingface.co/zxcvb20001/NeuroSTORM/tree/main/fmrifound
+2. Put the checkpoint in your project and point training at it
+
+The repo already expects pretrained checkpoints via --load_model_path, and it also has a pretrained_models folder in the documented project structure. So the simplest setup is:
+
+Download the .ckpt from Hugging Face
+Save it under something like pretrained_models/
+Pass that path through --load_model_path
+The README also documents --freeze_feature_extractor, --num_classes, and the task/head flow for downstream classification. Source:
+
+https://github.com/CUHK-AIM-Group/NeuroSTORM
+https://cuhk-aim-group.github.io/NeuroSTORM/
+3. Make your downstream task a 2-class classification task
+
+For your pain task, you want:
+
+num_classes = 2
+labels fixed as:
+0 = non-painful
+1 = painful
+In the NeuroSTORM docs, downstream tasks are wired by:
+
+defining labels in make_subject_dict in data_module.py
+choosing a classification head in models/heads/cls_head.py
+setting the task type with the downstream-task arguments
+That means your code path should be:
+
+dataset/datamodule returns the label from your CSV
+model head outputs 2 logits
+loss is classification loss
+Source:
+
+https://github.com/CUHK-AIM-Group/NeuroSTORM
+4. Start with linear probing, then fine-tune
+
+Best first run:
+
+load pretrained checkpoint
+freeze the backbone with --freeze_feature_extractor
+train only the final classification head for painful vs non-painful
+Then second run:
+
+remove --freeze_feature_extractor
+fine-tune the whole network with a smaller learning rate
+This is the safest transfer-learning sequence for a new fMRI task.
+
+5. Use the classification head, not the pretraining objective
+
+When using a pretrained checkpoint for your own task:
+
+do not run in pretraining mode
+do not train with MAE reconstruction loss
+do not train with contrastive loss
+do train with the classification head and classification labels
+In practice that means:
+
+--pretraining should be off
+your task type should be classification
+your head should be the classification head
+--num_classes 2
+6. What the final head should look like
+
+Conceptually, the pretrained backbone gives you a feature vector, and the final head maps it to two classes:
+
+self.classifier = nn.Linear(feature_dim, 2)
+Forward:
+
+features = backbone(x)
+logits = classifier(features)
+Training:
+
+loss = F.cross_entropy(logits, labels)
+Meaning of outputs:
+
+logit index 0 = non-painful
+logit index 1 = painful
+That mapping comes from your dataset labels.
+
+7. The concrete run configuration you want
+
+Your training run should look roughly like this logically:
+
+python main.py \
+  --model <matching_backbone_name> \
+  --load_model_path pretrained_models/<checkpoint>.ckpt \
+  --downstream_task_type classification \
+  --num_classes 2 \
+  --task_name pain_classification \
+  --freeze_feature_extractor
+Then for full fine-tuning:
+
+python main.py \
+  --model <matching_backbone_name> \
+  --load_model_path pretrained_models/<checkpoint>.ckpt \
+  --downstream_task_type classification \
+  --num_classes 2 \
+  --task_name pain_classification
+Replace <matching_backbone_name> with the backbone corresponding to the checkpoint family you chose.
+
+8. The parts of your repo that must be aligned
+
+Before this works cleanly, these pieces must agree:
+
+main.py
+Needs to pass load_model_path, num_classes=2, and classification-task settings.
+
+utils/data_module.py
+Needs to build the subject/sample dictionary from your CSV and emit labels 0/1.
+
+datasets/fmri_datasets.py
+Needs to return (x, label) for your pain task.
+
+models/neurostorm.py
+Needs a 2-class output head on top of the pretrained features, unless this repo already attaches the head through its loader.
+
+9. One important checkpoint-loading caveat
+
+These Hugging Face files are .ckpt files, so they are likely Lightning checkpoints. If loading fails, the common reason is one of these:
+
+the local backbone config does not match the checkpoint
+the saved parameter names have a prefix like model. or backbone.
+the checkpoint was saved with a different head than your current task
+In that case, you load only backbone weights and ignore the old head. That is normal for transfer learning.
+
+10. Recommended order
+
+Download one checkpoint into pretrained_models/
+Wire your pain CSV into the datamodule/dataset
+Set num_classes=2
+Train with frozen backbone
+Fine-tune the full model
+Evaluate with subject-wise splits to avoid leakage
+If you want, the next best step is for me to turn this into an exact repo-specific checklist for your four files, using your pain CSV format:
+
+main.py
+utils/data_module.py
+datasets/fmri_datasets.py
+models/neurostorm.py
+I can do that as a file-by-file implementation guide.

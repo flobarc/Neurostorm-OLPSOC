@@ -19,7 +19,7 @@ from monai.networks.blocks import MLPBlock as Mlp
 
 from monai.networks.layers import DropPath, trunc_normal_
 from monai.utils import ensure_tuple_rep, look_up_option, optional_import
-from mamba_ssm import Mamba, Mamba2
+from mamba_ssm.modules.mamba_simple import Mamba
 
 from .patchembedding import PatchEmbed
 # from .redundant_dropout import redundant_dropout

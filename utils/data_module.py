@@ -3,7 +3,7 @@ import pytorch_lightning as pl
 import numpy as np
 import pandas as pd
 from torch.utils.data import DataLoader, Subset
-from datasets.fmri_datasets import HCP1200, ABCD, UKB, Cobre, ADHD200, UCLA, HCPEP, HCPTASK, GOD, MOVIE, TransDiag
+from datasets.fmri_datasets import HCP1200, ABCD, UKB, Cobre, ADHD200, UCLA, HCPEP, HCPTASK, GOD, MOVIE, TransDiag, OLPSOC
 from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
 from .parser import str2bool
 
@@ -74,6 +74,8 @@ class fMRIDataModule(pl.LightningDataModule):
             return MOVIE
         elif self.hparams.dataset_name == 'TransDiag':
             return TransDiag
+        elif self.hparams.dataset_name == 'OLPSOC':
+            return OLPSOC
         else:
             raise NotImplementedError
 
@@ -475,6 +477,47 @@ class fMRIDataModule(pl.LightningDataModule):
             
             print('Load dataset MOVIE, {} subjects'.format(len(final_dict)))
         
+        elif self.hparams.dataset_name == "OLPSOC":
+            csv_path = self.hparams.label_csv_path
+            if not csv_path:
+                raise ValueError("OLPSOC requires --label_csv_path")
+
+            meta_data = pd.read_csv(csv_path, sep=self.hparams.label_csv_sep)
+            required_columns = {"subject_id", "label"}
+            missing = required_columns - set(meta_data.columns)
+            if missing:
+                raise ValueError(f"OLPSOC CSV is missing required columns: {sorted(missing)}")
+
+            available_dirs = set(os.listdir(img_root)) if os.path.isdir(img_root) else set()
+            if {"run", "run_file"}.issubset(meta_data.columns):
+                available_mask = []
+                for _, row in meta_data.iterrows():
+                    subject_id = str(row["subject_id"])
+                    run_id = str(row["run"])
+                    run_file = str(row["run_file"])
+                    run_stem = os.path.splitext(run_file)[0]
+                    candidates = {
+                        run_stem,
+                        f"{subject_id}_run{run_id}",
+                        f"{subject_id}_run{run_id}_4D",
+                    }
+                    available_mask.append(any(candidate in available_dirs for candidate in candidates))
+                meta_data = meta_data[np.array(available_mask, dtype=bool)].copy()
+
+            if meta_data.empty:
+                raise ValueError(
+                    f"No OLPSOC rows matched directories under {img_root}. "
+                    "For a smoke test, make sure the copied run folders match the CSV."
+                )
+
+            for subject_id, subject_rows in meta_data.groupby("subject_id"):
+                subject_name = str(subject_id)
+                labels = subject_rows["label"].astype(int).tolist()
+                majority_label = int(round(float(np.mean(labels))))
+                final_dict[subject_name] = [0, majority_label]
+
+            print('Load dataset OLPSOC, {} subjects from {} available rows'.format(len(final_dict), len(meta_data)))
+        
         if self.hparams.dataset_name == "TransDiag":
             subject_list = os.listdir(img_root)
 
@@ -554,7 +597,9 @@ class fMRIDataModule(pl.LightningDataModule):
                 "task_name": self.hparams.task_name,
                 "shuffle_time_sequence": self.hparams.shuffle_time_sequence,
                 "label_scaling_method": self.hparams.label_scaling_method,
-                "dtype": 'float16'}
+                "dtype": 'float16',
+                "label_csv_path": self.hparams.label_csv_path,
+                "label_csv_sep": self.hparams.label_csv_sep}
         
         subject_dict = self.make_subject_dict()
         
@@ -595,7 +640,7 @@ class fMRIDataModule(pl.LightningDataModule):
             return {
                 "batch_size": self.hparams.batch_size if train else self.hparams.eval_batch_size,
                 "num_workers": self.hparams.num_workers,
-                "drop_last": True,
+                "drop_last": train,
                 "pin_memory": False,
                 "persistent_workers": (train and (self.hparams.strategy == 'ddp')),
                 "shuffle": train
@@ -637,5 +682,7 @@ class fMRIDataModule(pl.LightningDataModule):
         group.add_argument("--with_voxel_norm", type=str2bool, default=False)
         group.add_argument("--shuffle_time_sequence", action='store_true')
         group.add_argument("--limit_training_samples", type=float, default=None, help="use if you want to limit training samples")
+        group.add_argument("--label_csv_path", type=str, default=None, help="path to a labeled CSV for custom datasets like OLPSOC")
+        group.add_argument("--label_csv_sep", type=str, default=";", help="CSV delimiter for --label_csv_path")
 
         return parser
